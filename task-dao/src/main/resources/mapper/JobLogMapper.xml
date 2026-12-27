@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.taskflow.dao.mapper.JobLogMapper">
+
+    <!-- 按执行 ID 升序返回日志，索引 idx_execution_id_id 覆盖查询。 -->
+    <select id="selectByExecutionId" resultType="com.taskflow.dao.entity.JobLogDO">
+        SELECT *
+        FROM job_log
+        WHERE execution_id = #{executionId}
+        ORDER BY id ASC
+        LIMIT #{limit}
+    </select>
+
+</mapper>

@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.taskflow.dao.mapper.JobOutboxMapper">
+
+    <!--
+      压测与运行监控使用的积压快照：
+      - PENDING 与 SENDING 都可能还未发布；
+      - MIN(create_time) 用于计算最老消息从创建到现在的等待时间；
+      - 只返回一行聚合结果，采集成本固定。
+    -->
+    <select id="selectBacklogStats"
+            resultType="com.taskflow.dao.query.OutboxBacklogStats">
+        SELECT COUNT(*) AS pendingCount,
+               MIN(create_time) AS oldestPendingTime
+        FROM job_outbox
+        WHERE publish_status IN ('PENDING', 'SENDING')
+    </select>
+
+    <!--
+      Outbox 发布候选：
+      - PENDING：等待首次/退避后投递；
+      - SENDING：租约已过期的消息可被任意 Scheduler 重新抢占（覆盖 Publisher 崩溃窗口）；
+      - next_retry_time 在两种状态下分别表示“下次投递时间”和“租约到期时间”；
+      - 索引 idx_publish_scan(publish_status, next_retry_time, id) 覆盖该查询。
+    -->
+    <select id="selectPublishCandidates" resultType="com.taskflow.dao.entity.JobOutboxDO">
+        SELECT *
+        FROM job_outbox
+        WHERE publish_status IN ('PENDING', 'SENDING')
+          AND next_retry_time &lt;= #{now}
+        ORDER BY next_retry_time ASC, id ASC
+        LIMIT #{limit}
+    </select>
+
+    <!--
+      租约抢占：
+      - 只有 PENDING/过期 SENDING 且 next_retry_time <= now 才能抢；
+      - 抢占成功后 next_retry_time 变成租约到期时间（now + leaseSeconds）；
+      - 多 Scheduler 同时扫描时只有一个实例 affected=1。
+    -->
+    <update id="claimForPublish">
+        UPDATE job_outbox
+        SET publish_status = 'SENDING',
+            next_retry_time = #{leaseExpiry},
+            update_time = #{now}
+        WHERE id = #{id}
+          AND publish_status IN ('PENDING', 'SENDING')
+          AND next_retry_time &lt;= #{now}
+    </update>
+
+    <!--
+      发布成功：
+      - 必须仍是 SENDING 且租约值未被其他实例改写，避免慢实例覆盖新租约；
+      - 清空 last_error，记录 published_time。
+    -->
+    <update id="markPublished">
+        UPDATE job_outbox
+        SET publish_status = 'PUBLISHED',
+            published_time = #{now},
+            last_error = NULL,
+            update_time = #{now}
+        WHERE id = #{id}
+          AND publish_status = 'SENDING'
+          AND next_retry_time = #{leaseExpiry}
+    </update>
+
+    <!--
+      发布失败：
+      - retry_count+1，记录错误原因；
+      - 未达上限回到 PENDING 并按退避设置 next_retry_time；
+      - 达到上限由 Service 传 FAILED；
+      - 同样校验租约归属。
+    -->
+    <update id="markPublishFailed">
+        UPDATE job_outbox
+        SET publish_status = #{publishStatus},
+            retry_count = retry_count + 1,
+            next_retry_time = #{nextRetryTime,jdbcType=TIMESTAMP},
+            last_error = #{lastError,jdbcType=VARCHAR},
+            update_time = #{now}
+        WHERE id = #{id}
+          AND publish_status = 'SENDING'
+          AND next_retry_time = #{leaseExpiry}
+    </update>
+
+</mapper>

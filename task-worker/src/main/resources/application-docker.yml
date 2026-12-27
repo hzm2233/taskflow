@@ -1,0 +1,12 @@
+spring:
+  datasource:
+    url: jdbc:mysql://mysql:3306/taskflow?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true
+  data:
+    redis:
+      host: redis
+  rabbitmq:
+    host: rabbitmq
+
+logging:
+  level:
+    com.taskflow: INFO

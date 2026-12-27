@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.taskflow.dao.mapper.WorkerNodeMapper">
+
+    <!--
+      Worker 注册/心跳 upsert：
+      - 首次启动插入 register_time；
+      - 后续心跳只更新 IP/端口/状态/最后心跳，不覆盖首次注册时间；
+      - 唯一键 uk_worker_id 保证一个 Worker 一行。
+    -->
+    <insert id="upsertOnline">
+        INSERT INTO worker_node (worker_id, worker_ip, worker_port, worker_status,
+                                 last_heartbeat_time, register_time)
+        VALUES (#{workerId}, #{workerIp}, #{workerPort}, 'ONLINE', NOW(3), NOW(3))
+        ON DUPLICATE KEY UPDATE
+            worker_ip = VALUES(worker_ip),
+            worker_port = VALUES(worker_port),
+            worker_status = 'ONLINE',
+            last_heartbeat_time = NOW(3)
+    </insert>
+
+    <!-- 优雅停机：Worker 主动置 OFFLINE，Redis Key 同时删除。 -->
+    <update id="markOffline">
+        UPDATE worker_node
+        SET worker_status = 'OFFLINE'
+        WHERE worker_id = #{workerId}
+    </update>
+
+    <!-- Admin 检查器根据 Redis 心跳修正 DB 状态；状态相同则不更新，减少写放大。 -->
+    <update id="updateStatus">
+        UPDATE worker_node
+        SET worker_status = #{workerStatus}
+        WHERE worker_id = #{workerId}
+          AND worker_status &lt;&gt; #{workerStatus}
+    </update>
+
+</mapper>

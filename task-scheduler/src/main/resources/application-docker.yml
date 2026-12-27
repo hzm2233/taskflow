@@ -1,0 +1,15 @@
+# Docker 环境覆盖配置（激活 docker profile 时生效）
+spring:
+  # 覆盖数据源：容器网络内通过服务名 mysql 访问，端口为容器内 3306
+  datasource:
+    # 与本地配置保持相同的字符集/时区/批量重写参数
+    url: jdbc:mysql://mysql:3306/taskflow?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true
+  # 覆盖 RabbitMQ 主机：容器网络内通过服务名 rabbitmq 访问
+  rabbitmq:
+    host: rabbitmq
+
+# 日志级别与基础配置保持一致
+logging:
+  level:
+    # 业务包统一 INFO
+    com.taskflow: INFO

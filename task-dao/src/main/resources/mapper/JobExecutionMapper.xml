@@ -1,0 +1,210 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.taskflow.dao.mapper.JobExecutionMapper">
+
+    <!-- execution_id 唯一索引点查，是 Worker 消费幂等判断的起点。 -->
+    <select id="selectByExecutionId" resultType="com.taskflow.dao.entity.JobExecutionDO">
+        SELECT *
+        FROM job_execution
+        WHERE execution_id = #{executionId}
+    </select>
+
+    <!--
+      Outbox 发布成功后的可观测状态。
+      只允许 WAITING -> DISPATCHED：Worker 可能在 Publisher 更新前已抢占为 RUNNING，
+      此时 affected=0，不能把 RUNNING 覆盖回 DISPATCHED。
+    -->
+    <update id="markDispatched">
+        UPDATE job_execution
+        SET execute_status = 'DISPATCHED',
+            update_time = #{now}
+        WHERE execution_id = #{executionId}
+          AND execute_status = 'WAITING'
+    </update>
+
+    <!--
+      Worker 抢占执行权（幂等核心）：
+      - 只有 WAITING/DISPATCHED 可抢占；
+      - retry_count 必须等于消息 retryCount，旧 attempt 的迟到消息无法抢占；
+      - start_time/deadline 使用数据库 NOW，deadline 来自执行快照 timeout_seconds；
+      - 行锁 + 条件更新保证多个 Worker 只有一个 affected=1。
+    -->
+    <update id="claimExecution">
+        UPDATE job_execution
+        SET execute_status = 'RUNNING',
+            worker_id = #{workerId},
+            start_time = NOW(3),
+            end_time = NULL,
+            duration_ms = NULL,
+            error_message = NULL,
+            next_retry_time = NULL,
+            deadline_time = DATE_ADD(NOW(3), INTERVAL timeout_seconds SECOND),
+            update_time = NOW(3)
+        WHERE execution_id = #{executionId}
+          AND execute_status IN ('WAITING', 'DISPATCHED')
+          AND retry_count = #{attempt}
+    </update>
+
+    <!--
+      成功结果写回：status + workerId + attempt 三重条件，
+      确保迟到结果/重复结果不会覆盖新 attempt 或恢复扫描的 TIMEOUT。
+    -->
+    <update id="markSuccess">
+        UPDATE job_execution
+        SET execute_status = 'SUCCESS',
+            end_time = NOW(3),
+            duration_ms = TIMESTAMPDIFF(MICROSECOND, start_time, NOW(3)) DIV 1000,
+            error_message = NULL,
+            update_time = NOW(3)
+        WHERE execution_id = #{executionId}
+          AND execute_status = 'RUNNING'
+          AND worker_id = #{workerId}
+          AND retry_count = #{attempt}
+    </update>
+
+    <!--
+      失败且仍有重试预算：
+      - status 保持 RUNNING 校验，保证只有当前执行者能写结果；
+      - retry_count+1 表示已消耗一次重试；
+      - next_retry_time 由 Service 按指数退避计算，供 Scheduler 重试扫描使用。
+    -->
+    <update id="markWaitingRetry">
+        UPDATE job_execution
+        SET execute_status = 'WAITING_RETRY',
+            retry_count = retry_count + 1,
+            next_retry_time = #{nextRetryTime,jdbcType=TIMESTAMP},
+            end_time = NOW(3),
+            duration_ms = TIMESTAMPDIFF(MICROSECOND, start_time, NOW(3)) DIV 1000,
+            error_message = #{errorMessage,jdbcType=VARCHAR},
+            update_time = NOW(3)
+        WHERE execution_id = #{executionId}
+          AND execute_status = 'RUNNING'
+          AND worker_id = #{workerId}
+          AND retry_count = #{attempt}
+          AND retry_count &lt; max_retry
+    </update>
+
+    <!-- 终态失败：业务异常且重试预算耗尽，或抛出不可重试异常。 -->
+    <update id="markFailed">
+        UPDATE job_execution
+        SET execute_status = 'FAILED',
+            end_time = NOW(3),
+            duration_ms = TIMESTAMPDIFF(MICROSECOND, start_time, NOW(3)) DIV 1000,
+            error_message = #{errorMessage,jdbcType=VARCHAR},
+            update_time = NOW(3)
+        WHERE execution_id = #{executionId}
+          AND execute_status = 'RUNNING'
+          AND worker_id = #{workerId}
+          AND retry_count = #{attempt}
+    </update>
+
+    <!-- Worker 本地超时：先如实记录 TIMEOUT，再由下一句按预算决定是否转重试。 -->
+    <update id="markTimeout">
+        UPDATE job_execution
+        SET execute_status = 'TIMEOUT',
+            end_time = NOW(3),
+            duration_ms = TIMESTAMPDIFF(MICROSECOND, start_time, NOW(3)) DIV 1000,
+            error_message = #{errorMessage,jdbcType=VARCHAR},
+            update_time = NOW(3)
+        WHERE execution_id = #{executionId}
+          AND execute_status = 'RUNNING'
+          AND worker_id = #{workerId}
+          AND retry_count = #{attempt}
+    </update>
+
+    <!-- 超时且仍有预算：TIMEOUT -> WAITING_RETRY，保留超时事实并进入重试队列。 -->
+    <update id="markTimeoutRetry">
+        UPDATE job_execution
+        SET execute_status = 'WAITING_RETRY',
+            retry_count = retry_count + 1,
+            next_retry_time = #{nextRetryTime,jdbcType=TIMESTAMP},
+            update_time = NOW(3)
+        WHERE execution_id = #{executionId}
+          AND execute_status = 'TIMEOUT'
+          AND retry_count = #{attempt}
+          AND retry_count &lt; max_retry
+    </update>
+
+    <!--
+      自动重试扫描：只取 WAITING_RETRY 且 next_retry_time 已到期。
+      索引 idx_status_retry(execute_status, next_retry_time) 覆盖该查询。
+    -->
+    <select id="selectRetryCandidates" resultType="com.taskflow.dao.entity.JobExecutionDO">
+        SELECT *
+        FROM job_execution
+        WHERE execute_status = 'WAITING_RETRY'
+          AND next_retry_time IS NOT NULL
+          AND next_retry_time &lt;= #{now}
+        ORDER BY next_retry_time ASC, id ASC
+        LIMIT #{limit}
+    </select>
+
+    <!--
+      重试派发抢占：
+      - WAITING_RETRY -> WAITING，只有 CAS 成功者才能插入新的派发 Outbox；
+      - deadline 重置为派发超时，避免刚派发就被恢复扫描判定超时；
+      - next_retry_time 清空，防止同一执行被重复扫描；
+      - 多 Scheduler 并发时只有一个 affected=1。
+    -->
+    <update id="casRetryDispatch">
+        UPDATE job_execution
+        SET execute_status = 'WAITING',
+            deadline_time = #{dispatchDeadline},
+            next_retry_time = NULL,
+            update_time = NOW(3)
+        WHERE execution_id = #{executionId}
+          AND execute_status = 'WAITING_RETRY'
+          AND next_retry_time IS NOT NULL
+          AND next_retry_time &lt;= #{now}
+    </update>
+
+    <!--
+      超时/失联恢复扫描：
+      - 只基于 deadline_time，不使用 Redis 心跳；
+      - deadline + grace 之后才认为超时，给正常结果落库留尾部时间；
+      - 覆盖 WAITING/DISPATCHED（消息未被消费）与 RUNNING（Worker 未上报）。
+    -->
+    <select id="selectRecoveryCandidates" resultType="com.taskflow.dao.entity.JobExecutionDO">
+        SELECT *
+        FROM job_execution
+        WHERE execute_status IN ('WAITING', 'DISPATCHED', 'RUNNING')
+          AND deadline_time &lt; DATE_SUB(NOW(3), INTERVAL #{graceSeconds} SECOND)
+        ORDER BY deadline_time ASC, id ASC
+        LIMIT #{limit}
+    </select>
+
+    <!--
+      恢复 CAS：
+      - expectedStatus/attempt 必须与扫描时一致，防止覆盖 Worker 刚写入的结果；
+      - deadline 必须仍然过期，防止重试派发重置 deadline 后被误判；
+      - WAITING/DISPATCHED 没有 start_time，duration_ms 置 NULL。
+    -->
+    <update id="markTimeoutForRecovery">
+        UPDATE job_execution
+        SET execute_status = 'TIMEOUT',
+            end_time = NOW(3),
+            duration_ms = IF(start_time IS NULL, NULL,
+                             TIMESTAMPDIFF(MICROSECOND, start_time, NOW(3)) DIV 1000),
+            error_message = #{errorMessage,jdbcType=VARCHAR},
+            update_time = NOW(3)
+        WHERE execution_id = #{executionId}
+          AND execute_status = #{expectedStatus}
+          AND retry_count = #{attempt}
+          AND deadline_time &lt; NOW(3)
+    </update>
+
+    <!-- 恢复超时后仍有预算：TIMEOUT -> WAITING_RETRY，交给重试派发扫描。 -->
+    <update id="markRecoveryRetry">
+        UPDATE job_execution
+        SET execute_status = 'WAITING_RETRY',
+            retry_count = retry_count + 1,
+            next_retry_time = #{nextRetryTime,jdbcType=TIMESTAMP},
+            update_time = NOW(3)
+        WHERE execution_id = #{executionId}
+          AND execute_status = 'TIMEOUT'
+          AND retry_count = #{attempt}
+          AND retry_count &lt; max_retry
+    </update>
+
+</mapper>

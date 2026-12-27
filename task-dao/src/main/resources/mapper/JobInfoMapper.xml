@@ -1,0 +1,158 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.taskflow.dao.mapper.JobInfoMapper">
+
+    <!--
+      调度基准时间统一取数据库时钟，避免多实例 JVM 时钟漂移导致“有的实例认为到期、有的认为未到期”。
+      NOW(3) 保留毫秒，与 DATETIME(3) 精度一致。
+    -->
+    <select id="selectDbNow" resultType="java.time.LocalDateTime">
+        SELECT NOW(3)
+    </select>
+
+    <!--
+      外部系统延迟任务注册的幂等点。
+      idempotency_key 只有延迟任务会填写，Cron 任务保持 NULL。
+    -->
+    <select id="selectByIdempotencyKey"
+            resultType="com.taskflow.dao.entity.JobInfoDO">
+        SELECT *
+        FROM job_info
+        WHERE idempotency_key = #{idempotencyKey}
+        LIMIT 1
+    </select>
+
+    <!--
+      到期任务扫描：
+      1. 只查 ENABLED + 未删除，DISABLED 任务永远不会被 Cron 自动触发；
+      2. next_trigger_time 必须非空且已到期；
+      3. 按到期时间升序，保证先到期的先处理；
+      4. LIMIT 限制单批处理量，避免长事务和内存压力。
+      索引 idx_due_scan(job_status, deleted, next_trigger_time) 覆盖该查询。
+    -->
+    <select id="selectDueJobs" resultType="com.taskflow.dao.entity.JobInfoDO">
+        SELECT *
+        FROM job_info
+        WHERE job_status = 'ENABLED'
+          AND deleted = 0
+          AND next_trigger_time IS NOT NULL
+          AND next_trigger_time &lt;= #{now}
+        ORDER BY next_trigger_time ASC
+        LIMIT #{limit}
+    </select>
+
+    <!--
+      多 Scheduler 抢占核心 SQL：
+      - version 必须等于扫描时读到的版本，CAS 成功才继续生成执行；
+      - 再次校验 ENABLED/deleted/next_trigger_time，防止扫描后被停用或删除；
+      - version+1 让其他竞争者在当前读时看到新版本并失败；
+      - next_trigger_time 允许为 NULL（Cron 无未来触发时停止扫描）。
+    -->
+    <update id="casAdvanceTrigger">
+        UPDATE job_info
+        SET next_trigger_time = #{nextTriggerTime,jdbcType=TIMESTAMP},
+            version = version + 1
+        WHERE id = #{id}
+          AND version = #{expectedVersion}
+          AND job_status = 'ENABLED'
+          AND deleted = 0
+          AND next_trigger_time IS NOT NULL
+          AND next_trigger_time &lt;= #{now}
+    </update>
+
+    <!--
+      延迟任务到期抢占：
+      - 与 Cron 共用 next_trigger_time 扫描入口；
+      - 抢占成功后清空 next_trigger_time 并停用任务，避免下一轮重复扫描；
+      - version CAS 保证多个 Scheduler 中只有一个能生成执行实例。
+    -->
+    <update id="casFireDelay">
+        UPDATE job_info
+        SET next_trigger_time = NULL,
+            job_status = 'DISABLED',
+            version = version + 1
+        WHERE id = #{id}
+          AND version = #{expectedVersion}
+          AND schedule_mode = 'DELAY'
+          AND job_status = 'ENABLED'
+          AND deleted = 0
+          AND next_trigger_time IS NOT NULL
+          AND next_trigger_time &lt;= #{now}
+    </update>
+
+    <!--
+      取消尚未触发的延迟任务。
+      到期抢占与取消都带 version 条件，最终只有一方成功。
+    -->
+    <update id="casCancelDelay">
+        UPDATE job_info
+        SET next_trigger_time = NULL,
+            job_status = 'DISABLED',
+            version = version + 1
+        WHERE id = #{id}
+          AND version = #{expectedVersion}
+          AND schedule_mode = 'DELAY'
+          AND job_status = 'ENABLED'
+          AND deleted = 0
+          AND next_trigger_time IS NOT NULL
+    </update>
+
+    <!--
+      启用/停用：Admin 与 Scheduler 共享 version 乐观锁。
+      - 启用时 nextTriggerTime 为计算出的未来时间；
+      - 停用时传 NULL，显式清空下一次触发；
+      - version CAS 防止覆盖 Scheduler 刚推进的时间。
+    -->
+    <update id="casUpdateStatus">
+        UPDATE job_info
+        SET job_status = #{jobStatus},
+            next_trigger_time = #{nextTriggerTime,jdbcType=TIMESTAMP},
+            version = version + 1
+        WHERE id = #{id}
+          AND version = #{expectedVersion}
+          AND deleted = 0
+    </update>
+
+    <!--
+      任务配置全量更新：
+      - 只更新可编辑字段，不直接改 job_status；
+      - next_trigger_time 由 Service 根据当前状态计算（ENABLED 未来时间 / DISABLED NULL）；
+      - WHERE version 保证 Admin 更新不会覆盖 Scheduler 的并发抢占。
+    -->
+    <update id="updateConfig">
+        UPDATE job_info
+        SET job_name = #{job.jobName},
+            job_group = #{job.jobGroup},
+            handler_name = #{job.handlerName},
+            job_type = #{job.jobType},
+            cron_expression = #{job.cronExpression},
+            job_params = #{job.jobParams,jdbcType=VARCHAR},
+            timeout_seconds = #{job.timeoutSeconds},
+            max_retry = #{job.maxRetry},
+            retry_interval_seconds = #{job.retryIntervalSeconds},
+            max_retry_interval_seconds = #{job.maxRetryIntervalSeconds},
+            description = #{job.description,jdbcType=VARCHAR},
+            next_trigger_time = #{nextTriggerTime,jdbcType=TIMESTAMP},
+            version = version + 1
+        WHERE id = #{job.id}
+          AND version = #{expectedVersion}
+          AND deleted = 0
+    </update>
+
+    <!--
+      逻辑删除：同时停用并清空下一次触发，避免删除后的任务继续被扫描。
+      历史执行/日志/Outbox 保留，保证审计链不丢。
+    -->
+    <update id="logicalDelete">
+        UPDATE job_info
+        SET deleted = 1,
+            job_status = 'DISABLED',
+            next_trigger_time = NULL,
+            version = version + 1
+        WHERE id = #{id}
+          AND version = #{expectedVersion}
+          AND deleted = 0
+    </update>
+
+</mapper>

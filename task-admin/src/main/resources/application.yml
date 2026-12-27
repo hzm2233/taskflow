@@ -1,0 +1,106 @@
+# TaskFlow 管理服务默认配置（本地/开发环境）
+server:
+  port: ${SERVER_PORT:8080} # HTTP 端口，可由环境变量覆盖
+  shutdown: graceful # 优雅停机，等待在途请求完成
+
+spring:
+  application:
+    name: taskflow-admin # 应用名
+  lifecycle:
+    timeout-per-shutdown-phase: 30s # 优雅停机最长等待 30 秒
+
+  datasource:
+    # 连接串：主机/端口/库名均可通过环境变量覆盖
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:13306}/taskflow?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true
+    username: ${MYSQL_USER:taskflow} # 数据库用户名
+    password: ${MYSQL_PASSWORD:taskflow} # 数据库密码，生产应由环境变量注入
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: ${DB_POOL_SIZE:10} # 连接池上限
+      minimum-idle: 2 # 最小空闲连接
+      connection-timeout: 3000 # 获取连接超时（毫秒）
+
+  # admin 不发布 MQ，显式排除 Rabbit 自动配置，避免健康检查产生额外依赖
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.amqp.RabbitAutoConfiguration
+
+  # Redisson 读取这些属性，不引入 Spring Data Redis
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:taskflow} # Redis 密码
+      database: ${REDIS_DATABASE:0} # Redis 库号
+
+  jackson:
+    time-zone: Asia/Shanghai # JSON 时间统一东八区
+    date-format: yyyy-MM-dd HH:mm:ss.SSS # 时间序列化格式
+    serialization:
+      write-dates-as-timestamps: false # 输出可读字符串而非时间戳
+
+mybatis-plus:
+  mapper-locations: classpath*:/mapper/**/*.xml # XML Mapper 位置
+  type-aliases-package: com.taskflow.dao.entity # 实体别名包
+  configuration:
+    map-underscore-to-camel-case: true # 下划线列名自动映射驼峰属性
+    log-impl: org.apache.ibatis.logging.slf4j.Slf4jImpl # SQL 日志交给 SLF4J
+  global-config:
+    banner: false # 关闭 MyBatis-Plus 启动横幅
+    db-config:
+      id-type: auto # 主键使用数据库自增
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus # 管理服务同时提供 Prometheus 指标
+  endpoint:
+    health:
+      show-details: always # 健康检查展示明细
+  health:
+    rabbit:
+      enabled: false # admin 不依赖 RabbitMQ，关闭对应健康检查
+
+taskflow:
+  admin:
+    # Cron 校验与下一次触发计算显式使用的时区
+    zone-id: Asia/Shanghai
+    # 手动立即执行时派发阶段的 deadline
+    dispatch-timeout-seconds: 300
+    # 每 15s 根据 Redis 心跳修正 worker_node 在线状态
+    worker-check-interval-ms: 15000
+    worker-check-initial-delay-ms: 5000 # 启动后延迟 5s 开始检查
+    # 执行记录查询未指定时间范围时默认最近 7 天
+    execution-query-default-days: 7
+  dlq:
+    enabled: true # 开启死信管理接口
+    management-url: ${RABBITMQ_MANAGEMENT_URL:http://localhost:15672} # Management API 地址
+    username: ${RABBITMQ_USER:taskflow} # Management API 用户名
+    password: ${RABBITMQ_PASSWORD:taskflow} # Management API 密码，生产由环境变量注入
+    vhost: ${RABBITMQ_VHOST:/} # RabbitMQ vhost
+    dead-queue: taskflow.job.dead.queue # 死信队列名
+    exchange: taskflow.job.exchange # 正常任务交换机
+    routing-key: job.dispatch # 正常派发路由键
+    dead-letter-exchange: taskflow.job.dlx # 死信交换机
+    dead-routing-key: job.dead # 死信路由键
+    list-limit: 50 # 默认查看条数
+    connect-timeout-ms: 3000 # 连接 Management API 超时
+    read-timeout-ms: 5000 # 读取响应超时
+  integration:
+    # Mall 调用 TaskFlow 新增内部接口时使用的令牌；为空时接口默认拒绝。
+    internal-token: ${TASKFLOW_INTERNAL_TOKEN:}
+    mall-jobs:
+      # Admin 启动时幂等创建 Mall 支付核对和每日统计任务。
+      enabled: ${TASKFLOW_MALL_JOBS_ENABLED:true}
+      payment-reconcile-cron: ${TASKFLOW_MALL_PAYMENT_RECONCILE_CRON:0 */5 * * * *}
+      daily-statistics-cron: ${TASKFLOW_MALL_DAILY_STATISTICS_CRON:0 5 0 * * *}
+      payment-reconcile-limit: ${TASKFLOW_MALL_PAYMENT_RECONCILE_LIMIT:100}
+      timeout-seconds: ${TASKFLOW_MALL_JOB_TIMEOUT_SECONDS:120}
+      max-retry: ${TASKFLOW_MALL_JOB_MAX_RETRY:3}
+      retry-interval-seconds: ${TASKFLOW_MALL_JOB_RETRY_INTERVAL_SECONDS:30}
+      max-retry-interval-seconds: ${TASKFLOW_MALL_JOB_MAX_RETRY_INTERVAL_SECONDS:300}
+
+logging:
+  level:
+    com.taskflow: INFO # 业务包日志级别

@@ -1,0 +1,175 @@
+# HTTP 服务配置
+server:
+  # 监听端口；可用 SERVER_PORT 环境变量覆盖，默认 8081
+  port: ${SERVER_PORT:8081}
+  # 优雅停机：先停止接收新请求并等待在途任务结束
+  shutdown: graceful
+
+# Spring 基础配置
+spring:
+  # 应用名，用于日志、监控与注册发现标识
+  application:
+    name: taskflow-scheduler
+  # 优雅停机时每个阶段最长等待时间
+  lifecycle:
+    timeout-per-shutdown-phase: 30s
+
+  # 数据源配置
+  datasource:
+    # MySQL 连接串；主机/端口由 MYSQL_HOST/MYSQL_PORT 覆盖，默认 localhost:13306
+    # 参数说明：UTF-8、禁用 SSL、允许公钥检索、会话时区 Asia/Shanghai、批量语句重写
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:13306}/taskflow?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true
+    # 数据库用户名；由 MYSQL_USER 环境变量覆盖，默认值仅用于本地开发
+    username: ${MYSQL_USER:taskflow}
+    # 数据库密码；由 MYSQL_PASSWORD 环境变量覆盖，生产环境必须显式注入
+    password: ${MYSQL_PASSWORD:taskflow}
+    # MySQL 8 驱动类名
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    # HikariCP 连接池配置
+    hikari:
+      # 最大连接数；由 DB_POOL_SIZE 覆盖，默认 10
+      maximum-pool-size: ${DB_POOL_SIZE:10}
+      # 最小空闲连接数
+      minimum-idle: 2
+      # 获取连接的最长等待时间（毫秒），超时快速失败
+      connection-timeout: 3000
+
+  # Spring 定时任务线程池配置
+  task:
+    scheduling:
+      pool:
+        # 定时任务线程数：需同时承载 Cron 扫描、Outbox 发布、重试与恢复任务
+        size: 6
+      # 线程名前缀，便于日志排查
+      thread-name-prefix: taskflow-sched-
+
+  # RabbitMQ 连接与生产者可靠投递配置
+  rabbitmq:
+    # Broker 主机；由 RABBITMQ_HOST 覆盖，默认 localhost
+    host: ${RABBITMQ_HOST:localhost}
+    # Broker 端口；由 RABBITMQ_PORT 覆盖，默认 5672
+    port: ${RABBITMQ_PORT:5672}
+    # 用户名；由 RABBITMQ_USER 覆盖
+    username: ${RABBITMQ_USER:taskflow}
+    # 密码；由 RABBITMQ_PASSWORD 覆盖，生产环境必须显式注入
+    password: ${RABBITMQ_PASSWORD:taskflow}
+    # 虚拟主机；由 RABBITMQ_VHOST 覆盖，默认根路径
+    virtual-host: ${RABBITMQ_VHOST:/}
+    # 开启 correlated Publisher Confirm：每条消息通过 CorrelationData 等待 ACK/NACK
+    publisher-confirm-type: correlated
+    # 开启 Returned：不可路由的消息会通过 ReturnsCallback 返回
+    publisher-returns: true
+    template:
+      # mandatory=true：无法路由到队列时退回生产者，而不是静默丢弃
+      mandatory: true
+
+  # Jackson 序列化配置
+  jackson:
+    # 统一时区，避免消息/接口中的时间出现偏移
+    time-zone: Asia/Shanghai
+    # 日期时间输出格式
+    date-format: yyyy-MM-dd HH:mm:ss.SSS
+    serialization:
+      # 以 ISO 字符串而非时间戳输出日期
+      write-dates-as-timestamps: false
+
+# MyBatis-Plus 配置
+mybatis-plus:
+  # Mapper XML 位置
+  mapper-locations: classpath*:/mapper/**/*.xml
+  # 实体类别名包，XML 中可用短类名
+  type-aliases-package: com.taskflow.dao.entity
+  configuration:
+    # 下划线列名自动映射为驼峰属性
+    map-underscore-to-camel-case: true
+    # SQL 日志交给 SLF4J，便于统一日志级别控制
+    log-impl: org.apache.ibatis.logging.slf4j.Slf4jImpl
+  global-config:
+    # 关闭启动 Banner
+    banner: false
+    db-config:
+      # 主键策略：数据库自增
+      id-type: auto
+
+# Actuator 监控端点配置
+management:
+  endpoints:
+    web:
+      exposure:
+        # 压测时通过 Prometheus 端点采集调度、Outbox 与 JVM 指标
+        include: health,info,prometheus
+  endpoint:
+    health:
+      # 健康检查展示详细信息
+      show-details: always
+
+# TaskFlow 调度相关配置
+taskflow:
+  # Cron 到期任务扫描
+  scheduler:
+    # 是否启用扫描；维护时可临时关闭，任务数据保留
+    scan-enabled: true
+    # 扫描间隔（毫秒）
+    scan-interval-ms: 1000
+    # 启动后首轮扫描延迟（毫秒），避免与基础设施初始化竞争
+    scan-initial-delay-ms: 1500
+    # 单轮最多扫描的到期任务数
+    scan-batch-size: 200
+    # WAITING/DISPATCHED 状态的派发超时时间（秒），超时后由恢复扫描接管
+    dispatch-timeout-seconds: 300
+    # 错过触发点的处理策略：FIRE_ONCE 补执行一次；SKIP 过期过久直接跳过
+    misfire-policy: FIRE_ONCE
+    # SKIP 策略下判定“过期过久”的阈值（秒）
+    misfire-threshold-seconds: 60
+    # 显式时区，CronExpression.next 必须基于该 ZoneId
+    zone-id: Asia/Shanghai
+  # 自动重试派发扫描
+  retry:
+    # 扫描间隔（毫秒）
+    scan-interval-ms: 1000
+    # 启动后首轮扫描延迟（毫秒）
+    scan-initial-delay-ms: 2000
+    # 单轮最多处理的到期重试执行数
+    batch-size: 200
+  # 超时与故障恢复扫描
+  recovery:
+    # 扫描间隔（毫秒）
+    scan-interval-ms: 5000
+    # 启动后首轮扫描延迟（毫秒）
+    scan-initial-delay-ms: 5000
+    # 单轮最多处理的超时执行数
+    batch-size: 200
+    # deadline 之后额外等待的宽限时间（秒），给 Worker 留出结果落库与 ACK 时间
+    grace-seconds: 30
+  # Transactional Outbox 发布
+  outbox:
+    # 发布开关；关闭后不发送，但 PENDING 记录保留
+    enabled: true
+    # 发布扫描间隔（毫秒）
+    poll-interval-ms: 1000
+    # 启动后首轮发布扫描延迟（毫秒）
+    initial-delay-ms: 2000
+    # 单轮最多投递的 Outbox 记录数
+    batch-size: 100
+    # SENDING 租约时长（秒），过期后可被其他实例重新抢占
+    lease-seconds: 60
+    # 等待 Publisher Confirm 的超时时间（毫秒）
+    confirm-timeout-ms: 3000
+    # 发布失败的最大重试次数，超过后置为 FAILED
+    max-retry: 10
+    # 指数退避基准间隔（秒）
+    base-backoff-seconds: 5
+    # 指数退避延迟上限（秒）
+    max-backoff-seconds: 300
+  # 业务指标采集配置
+  metrics:
+    # Outbox 积压 Gauge 的数据库采样间隔（毫秒）
+    outbox-collect-interval-ms: 5000
+    # Scheduler 启动后延迟多久开始第一次采样
+    outbox-collect-initial-delay-ms: 3000
+
+# 日志级别配置
+logging:
+  level:
+    # 业务包统一 INFO，避免生产环境日志过载
+    com.taskflow: INFO

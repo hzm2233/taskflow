@@ -1,0 +1,170 @@
+# ===================== Web 服务 =====================
+server:
+  # HTTP 端口，默认 8082，可由环境变量 SERVER_PORT 覆盖
+  port: ${SERVER_PORT:8082}
+  # 优雅停机：先停止接收新请求/消息，再关闭线程池
+  shutdown: graceful
+
+# ===================== Spring 基础配置 =====================
+spring:
+  application:
+    # 应用名，用于日志与监控标识
+    name: taskflow-worker
+  lifecycle:
+    # 优雅停机每个阶段最长等待 30 秒
+    timeout-per-shutdown-phase: 30s
+
+  # 数据源：执行记录、业务日志、节点心跳均落库 MySQL
+  datasource:
+    # 连接串；MYSQL_HOST / MYSQL_PORT 可覆盖主机与端口。
+    # rewriteBatchedStatements 开启批量写入优化，serverTimezone 固定为上海时区
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:13306}/taskflow?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true
+    # 数据库账号，由环境变量 MYSQL_USER 覆盖
+    username: ${MYSQL_USER:taskflow}
+    # 数据库密码，由环境变量 MYSQL_PASSWORD 覆盖（切勿把明文写进注释）
+    password: ${MYSQL_PASSWORD:taskflow}
+    # MySQL 8 JDBC 驱动
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    # HikariCP 连接池
+    hikari:
+      # 最大连接数，默认 10，可由环境变量 DB_POOL_SIZE 覆盖
+      maximum-pool-size: ${DB_POOL_SIZE:10}
+      # 最小空闲连接数，保持 2 条热连接
+      minimum-idle: 2
+      # 获取连接超时 3 秒，快速失败而非无限等待
+      connection-timeout: 3000
+
+  # Redisson 心跳配置，不引入 Spring Data Redis
+  data:
+    redis:
+      # Redis 主机，由环境变量 REDIS_HOST 覆盖
+      host: ${REDIS_HOST:localhost}
+      # Redis 端口，由环境变量 REDIS_PORT 覆盖
+      port: ${REDIS_PORT:6379}
+      # Redis 密码，由环境变量 REDIS_PASSWORD 覆盖
+      password: ${REDIS_PASSWORD:taskflow}
+      # Redis 逻辑库编号，由环境变量 REDIS_DATABASE 覆盖
+      database: ${REDIS_DATABASE:0}
+
+  # RabbitMQ 消费端配置
+  rabbitmq:
+    # Broker 主机，由环境变量 RABBITMQ_HOST 覆盖
+    host: ${RABBITMQ_HOST:localhost}
+    # Broker 端口，由环境变量 RABBITMQ_PORT 覆盖
+    port: ${RABBITMQ_PORT:5672}
+    # 账号，由环境变量 RABBITMQ_USER 覆盖
+    username: ${RABBITMQ_USER:taskflow}
+    # 密码，由环境变量 RABBITMQ_PASSWORD 覆盖
+    password: ${RABBITMQ_PASSWORD:taskflow}
+    # 虚拟主机，由环境变量 RABBITMQ_VHOST 覆盖
+    virtual-host: ${RABBITMQ_VHOST:/}
+    listener:
+      simple:
+        # 手动 ACK：由 JobDispatchListener 显式 basicAck/basicNack，保证结果落库后才确认消息
+        acknowledge-mode: manual
+        # 每个消费者预取 1 条，避免任务堆积在单个 Worker 内存中
+        prefetch: 1
+        # 初始消费者并发数
+        concurrency: 4
+        # 最大消费者并发数
+        max-concurrency: 8
+        # 拒绝消息不重新入队，交由死信队列处理，避免毒消息无限循环
+        default-requeue-rejected: false
+        # 消费者停机最长等待 30 秒
+        shutdown-timeout: 30s
+        # 本地重试：仅作用于 listener 向容器抛异常的场景（抢占前的基础设施异常）
+        retry:
+          # 开启本地重试
+          enabled: true
+          # 最多尝试 3 次
+          max-attempts: 3
+          # 首次重试间隔 1000ms
+          initial-interval: 1000
+          # 每次重试间隔翻倍
+          multiplier: 2
+
+  # Jackson 序列化配置
+  jackson:
+    # 统一使用上海时区
+    time-zone: Asia/Shanghai
+    # 日期时间格式，精确到毫秒
+    date-format: yyyy-MM-dd HH:mm:ss.SSS
+    serialization:
+      # 日期输出为字符串而不是时间戳
+      write-dates-as-timestamps: false
+
+# ===================== MyBatis-Plus =====================
+mybatis-plus:
+  # Mapper XML 文件位置
+  mapper-locations: classpath*:/mapper/**/*.xml
+  # 实体别名包
+  type-aliases-package: com.taskflow.dao.entity
+  configuration:
+    # 下划线列名自动映射为驼峰属性
+    map-underscore-to-camel-case: true
+    # 使用 SLF4J 输出 SQL 日志
+    log-impl: org.apache.ibatis.logging.slf4j.Slf4jImpl
+  global-config:
+    # 关闭启动 banner
+    banner: false
+    db-config:
+      # 主键使用数据库自增
+      id-type: auto
+
+# ===================== Actuator 监控 =====================
+management:
+  endpoints:
+    web:
+      exposure:
+        # 压测时通过 Prometheus 端点采集执行结果、线程池与 JVM 指标
+        include: health,info,prometheus
+  endpoint:
+    health:
+      # 健康检查返回详细信息
+      show-details: always
+
+# ===================== TaskFlow Worker 自定义配置 =====================
+taskflow:
+  # Mall 内部接口配置。Worker 只通过 HTTP 访问 Mall，不直接访问 Mall 数据库。
+  mall:
+    # Mall 基础地址；Docker 内可覆盖为 http://mall-api:8080
+    base-url: ${MALL_BASE_URL:http://127.0.0.1:8080}
+    # 必须与 Mall 的 mall.internal.token 一致
+    internal-token: ${MALL_INTERNAL_TOKEN:}
+    # 建连超时（毫秒）
+    connect-timeout-ms: ${MALL_CONNECT_TIMEOUT_MS:3000}
+    # 读取超时（毫秒），应小于 Handler 的 timeoutSeconds
+    read-timeout-ms: ${MALL_READ_TIMEOUT_MS:30000}
+  worker:
+    # Worker 实例唯一标识，多实例部署必须不同，由环境变量 WORKER_ID 覆盖
+    id: ${WORKER_ID:worker-local}
+    # 注册到数据库的 IP，留空则启动时自动探测，由环境变量 WORKER_IP 覆盖
+    ip: ${WORKER_IP:}
+    # 心跳间隔 10 秒
+    heartbeat-interval-ms: 10000
+    # 应用启动后延迟 2 秒开始第一次定时心跳
+    heartbeat-initial-delay-ms: 2000
+    # Redis 心跳 Key 的 TTL 30 秒，允许连续丢失两次心跳
+    heartbeat-ttl-seconds: 30
+    # Worker 统一时区，与调度端保持一致
+    zone-id: Asia/Shanghai
+    # 监听队列：业务 Worker 使用默认队列；压测 Worker 配置为压测队列实现隔离
+    dispatch-queue: ${TASKFLOW_WORKER_DISPATCH_QUEUE:taskflow.job.dispatch.queue}
+  # 专用压测 Handler 开关；生产环境默认关闭，loadtest Compose 中显式开启
+  loadtest:
+    enabled: ${TASKFLOW_LOADTEST_ENABLED:false}
+  executor:
+    # 核心线程数
+    core-size: 8
+    # 最大线程数
+    max-size: 16
+    # 有界队列容量，满后拒绝并按可重试失败处理
+    queue-capacity: 100
+    # 非核心线程空闲存活秒数
+    keep-alive-seconds: 60
+
+# ===================== 日志级别 =====================
+logging:
+  level:
+    # TaskFlow 业务包输出 INFO 及以上
+    com.taskflow: INFO

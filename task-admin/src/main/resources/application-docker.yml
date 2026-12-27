@@ -1,0 +1,16 @@
+# Docker Compose 环境覆盖配置：使用服务名而非 localhost
+spring:
+  datasource:
+    # 容器内通过服务名 mysql 访问数据库
+    url: jdbc:mysql://mysql:3306/taskflow?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true
+  data:
+    redis:
+      host: redis # 容器内通过服务名 redis 访问
+
+taskflow:
+  dlq:
+    management-url: http://rabbitmq:15672 # 容器内通过服务名访问 Management API
+
+logging:
+  level:
+    com.taskflow: INFO # 容器环境日志级别

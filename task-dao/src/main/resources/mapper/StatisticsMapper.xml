@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.taskflow.dao.mapper.StatisticsMapper">
+
+    <!--
+      Dashboard 概览：用一条 SQL 聚合多个计数，减少页面加载的数据库往返。
+      每个子查询都命中已有索引：
+      - job_info.idx_due_scan；
+      - job_execution.idx_create_time / idx_status_deadline / idx_status_retry；
+      - job_outbox.idx_publish_scan。
+    -->
+    <select id="selectCounters" resultType="com.taskflow.dao.query.DashboardCounters">
+        SELECT
+            <!-- 任务总数（不含逻辑删除） -->
+            (SELECT COUNT(*) FROM job_info
+             WHERE deleted = 0) AS total_jobs,
+            <!-- 已启用任务数 -->
+            (SELECT COUNT(*) FROM job_info
+             WHERE deleted = 0 AND job_status = 'ENABLED') AS enabled_jobs,
+            <!-- 今日成功执行数（按创建时间归属当天） -->
+            (SELECT COUNT(*) FROM job_execution
+             WHERE create_time &gt;= #{todayStart} AND execute_status = 'SUCCESS') AS today_success,
+            <!-- 今日失败执行数（终态 FAILED） -->
+            (SELECT COUNT(*) FROM job_execution
+             WHERE create_time &gt;= #{todayStart} AND execute_status = 'FAILED') AS today_failed,
+            <!-- 今日超时执行数（仅统计当前仍为 TIMEOUT 的记录，转重试后不再计入） -->
+            (SELECT COUNT(*) FROM job_execution
+             WHERE create_time &gt;= #{todayStart} AND execute_status = 'TIMEOUT') AS today_timeout,
+            <!-- 当前正在执行的条数 -->
+            (SELECT COUNT(*) FROM job_execution
+             WHERE execute_status = 'RUNNING') AS running_executions,
+            <!-- 当前等待自动重试的条数 -->
+            (SELECT COUNT(*) FROM job_execution
+             WHERE execute_status = 'WAITING_RETRY') AS waiting_retry_executions,
+            <!-- 待投递或投递中的 Outbox 消息数（PENDING + 租约中的 SENDING） -->
+            (SELECT COUNT(*) FROM job_outbox
+             WHERE publish_status IN ('PENDING', 'SENDING')) AS pending_outbox
+    </select>
+
+    <!--
+      按天聚合执行趋势：
+      - create_time 范围过滤 + DATE_FORMAT 分组；
+      - 只统计 SUCCESS/FAILED/TIMEOUT；
+      - 没有数据的日期由 Service 补 0，前端图表保持连续。
+    -->
+    <select id="selectDailyTrend" resultType="com.taskflow.dao.query.DailyExecutionStat">
+        SELECT DATE_FORMAT(create_time, '%Y-%m-%d') AS stat_date,
+               SUM(CASE WHEN execute_status = 'SUCCESS' THEN 1 ELSE 0 END) AS success_count,
+               SUM(CASE WHEN execute_status = 'FAILED' THEN 1 ELSE 0 END) AS failed_count,
+               SUM(CASE WHEN execute_status = 'TIMEOUT' THEN 1 ELSE 0 END) AS timeout_count
+        FROM job_execution
+        WHERE create_time &gt;= #{startTime}
+          AND create_time &lt; #{endTime}
+        GROUP BY DATE_FORMAT(create_time, '%Y-%m-%d')
+        ORDER BY stat_date ASC
+    </select>
+
+</mapper>
